@@ -53,6 +53,9 @@
   .res button { height: 40px; padding: 0 12px; }
   .res button.go2 { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
   .spot { width: 100%; margin-top: 8px; }
+  .voice { height: 32px; padding: 0 14px; font: 700 14px var(--mono); background: var(--panel); color: var(--ok);
+           border: 1px solid var(--line); }
+  .voice.off { color: var(--dim); }
   .msg { font-size: 14px; color: var(--dim); margin: 8px 0 0; min-height: 1.2em; }
 </style>
 </head>
@@ -73,6 +76,7 @@
     <div class="row"><span class="k">Speed</span><span class="v" id="spd">-</span></div>
     <div class="row"><span class="k">Sent</span><span class="v" id="sent">0</span></div>
     <div class="row"><span class="k">Screen lock</span><span class="v" id="wake">-</span></div>
+    <div class="row"><span class="k">Voice prompts</span><button class="voice" id="voice" type="button">On</button></div>
   </div>
   <h2>Where to?</h2>
   <form class="search" id="searchForm">
@@ -190,10 +194,44 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && wanted) keepAwake();
 });
 
-function onStatus(ev) {
+/* ---- spoken prompts: the board sends "BikeNode|cue|detail|seq|text"; each new seq is spoken once ---- */
+let voiceOn = true, lastSay = null;
+try { voiceOn = localStorage.getItem("bn_voice") !== "0"; } catch (e) {}
+function showVoice() { $("voice").textContent = voiceOn ? "On" : "Off"; $("voice").className = "voice" + (voiceOn ? "" : " off"); }
+showVoice();
+function speakable(t) {
+  return t.replace(/\bRd\b/g, "Road").replace(/\bMg\b/g, "Marg").replace(/\bSt\b/g, "Street")
+          .replace(/\bLn\b/g, "Lane").replace(/\bChk\b/g, "Chowk").replace(/\bNH\s?(\d+)/g, "N H $1")
+          .replace(/\s\/\s/g, " or ");
+}
+function speak(text) {
+  if (!voiceOn || !("speechSynthesis" in window) || !text) return;
+  const u = new SpeechSynthesisUtterance(speakable(text));
+  const v = speechSynthesis.getVoices().find((x) => x.lang === "en-IN") ||
+            speechSynthesis.getVoices().find((x) => x.lang.startsWith("en"));
+  if (v) u.voice = v;
+  u.lang = v ? v.lang : "en-IN";
+  u.rate = 1.0;
+  speechSynthesis.cancel();                 /* the newest prompt wins */
+  speechSynthesis.speak(u);
+}
+$("voice").addEventListener("click", () => {
+  voiceOn = !voiceOn;
+  try { localStorage.setItem("bn_voice", voiceOn ? "1" : "0"); } catch (e) {}
+  showVoice();
+  if (voiceOn) speak("Voice prompts on.");
+  else if ("speechSynthesis" in window) speechSynthesis.cancel();
+});
+
+function onStatus(ev, initial) {
   const t = new TextDecoder().decode(ev.target.value).split("|");
   $("cue").textContent = t[1] || "-";
   $("cue2").textContent = t[2] || "";
+  if (t.length >= 5) {
+    const seq = t[3], text = t.slice(4).join("|");
+    if (lastSay !== null && seq !== lastSay && !initial) speak(text);
+    lastSay = seq;
+  }
 }
 
 async function linkGatt() {
@@ -207,7 +245,7 @@ async function linkGatt() {
     const st = await svc.getCharacteristic(STATUS);
     st.addEventListener("characteristicvaluechanged", onStatus);
     await st.startNotifications();
-    onStatus({ target: { value: await st.readValue() } });
+    onStatus({ target: { value: await st.readValue() } }, true);   /* catch up silently */
   } catch (e) { /* status is optional */ }
   setState("Linked", "ok");
   setRow("bt", device.name || "BikeNode", "ok");
@@ -228,6 +266,7 @@ async function reconnect() {
 $("connect").addEventListener("click", async () => {
   err("");
   wanted = true;
+  if (voiceOn && "speechSynthesis" in window) speak("BikeNode voice on.");   /* needs this tap to unlock audio */
   startLocation();
   keepAwake();
   try {
