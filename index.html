@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0A0B0C">
+<title>BikeNode phone GPS</title>
+<style>
+  :root {
+    --bg: #0A0B0C; --panel: #16181A; --line: #2A2D31; --text: #F4F4F1; --dim: #9EA2A7;
+    --accent: #FFD23F; --accent-text: #121314; --warn: #FF9A55; --ok: #4CD964;
+    --mono: ui-monospace, "Space Mono", "Roboto Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); }
+  body { min-height: 100dvh; display: flex; flex-direction: column; padding: 0 16px env(safe-area-inset-bottom); }
+  .bar { display: flex; align-items: center; gap: 8px; height: 36px; font: 700 12px var(--mono); color: var(--dim);
+         letter-spacing: .04em; text-transform: uppercase; }
+  .dot { width: 8px; height: 8px; transform: rotate(45deg); background: var(--dim); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+  .bar .right { margin-left: auto; }
+  h1 { font-size: 34px; line-height: 1.05; margin: 18px 0 4px; letter-spacing: -.01em; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--dim); font-size: 15px; line-height: 1.4; margin: 0 0 16px; }
+  .cue { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px 16px; margin-bottom: 8px; }
+  .cue .big { font-size: 28px; font-weight: 700; }
+  .cue .small { color: var(--dim); font-size: 14px; margin-top: 2px; min-height: 1.2em; }
+  .rows { margin: 8px 0 0; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .row .k { font-weight: 700; font-size: 16px; }
+  .row .v { font: 700 14px var(--mono); color: var(--dim); text-align: right; }
+  .row .v.ok { color: var(--ok); } .row .v.warn { color: var(--warn); }
+  .err { color: var(--warn); font-size: 14px; margin: 12px 0 0; min-height: 1.2em; }
+  .spacer { flex: 1; min-height: 16px; }
+  .band { display: flex; gap: 8px; padding: 10px 0 16px; border-top: 1px solid var(--line); }
+  button { font: 700 18px var(--sans); border: 0; border-radius: 6px; height: 52px; cursor: pointer; }
+  button.go { flex: 1; background: var(--accent); color: var(--accent-text); display: flex; align-items: center;
+              justify-content: space-between; padding: 0 18px; }
+  button.go:disabled { opacity: .5; }
+  button.sq { width: 56px; background: var(--panel); color: var(--text); border: 1px solid var(--line); font-size: 15px; }
+  .note { font-size: 13px; color: var(--dim); line-height: 1.45; margin: 14px 0 0; }
+</style>
+</head>
+<body>
+  <div class="bar"><span id="clock">--:--</span><i class="dot" id="dot"></i><span id="state">Not linked</span>
+    <span class="right" id="rate"></span></div>
+
+  <h1>Bike<span>Node</span> GPS</h1>
+  <p class="sub">Sends this phone's location to the BikeNode navigator over Bluetooth, about once a second.
+    Keep this page open with the screen on while riding.</p>
+
+  <div class="cue"><div class="big" id="cue">-</div><div class="small" id="cue2">Next instruction appears here once linked</div></div>
+
+  <div class="rows">
+    <div class="row"><span class="k">Bluetooth</span><span class="v" id="bt">Off</span></div>
+    <div class="row"><span class="k">Location</span><span class="v" id="geo">Not started</span></div>
+    <div class="row"><span class="k">Accuracy</span><span class="v" id="acc">-</span></div>
+    <div class="row"><span class="k">Speed</span><span class="v" id="spd">-</span></div>
+    <div class="row"><span class="k">Sent</span><span class="v" id="sent">0</span></div>
+    <div class="row"><span class="k">Screen lock</span><span class="v" id="wake">-</span></div>
+  </div>
+  <p class="err" id="err"></p>
+  <p class="note" id="support"></p>
+
+  <div class="spacer"></div>
+  <div class="band">
+    <button class="go" id="connect"><span id="connectText">Connect</span><span aria-hidden="true">&rsaquo;</span></button>
+    <button class="sq" id="stop" title="Disconnect">Stop</button>
+  </div>
+
+<script>
+"use strict";
+const SVC    = "b1ce0001-7a3e-4c1e-9d2b-5f0e8c6a1b00";
+const POS    = "b1ce0002-7a3e-4c1e-9d2b-5f0e8c6a1b00";
+const STATUS = "b1ce0003-7a3e-4c1e-9d2b-5f0e8c6a1b00";
+const $ = (id) => document.getElementById(id);
+
+let device = null, posChar = null, watchId = null, wakeLock = null, timer = null;
+let last = null, sent = 0, wanted = false, sending = false, sentWindow = [];
+
+function setRow(id, text, cls) { const e = $(id); e.textContent = text; e.className = "v" + (cls ? " " + cls : ""); }
+function setState(text, cls) { $("state").textContent = text; $("dot").className = "dot" + (cls ? " " + cls : ""); }
+function err(msg) { $("err").textContent = msg || ""; }
+
+setInterval(() => {
+  const d = new Date();
+  $("clock").textContent = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}, 1000);
+
+(function checkSupport() {
+  const notes = [];
+  if (!window.isSecureContext) notes.push("This page must be opened over HTTPS (or a host allowed in chrome://flags).");
+  if (!navigator.bluetooth) notes.push("Web Bluetooth is not available: use Chrome on Android.");
+  if (!navigator.geolocation) notes.push("Location is not available in this browser.");
+  $("support").textContent = notes.join(" ");
+  if (notes.length) $("connect").disabled = !navigator.bluetooth;
+})();
+
+/* 22-byte packet, little-endian: i32 lat_e7, i32 lon_e7, u16 speed_cm_s, u16 heading_cdeg,
+   u16 acc_dm, u16 flags (bit0 speed, bit1 heading), u32 utc_s, i16 tz_min */
+function packet(p) {
+  const c = p.coords, b = new DataView(new ArrayBuffer(22));
+  const speedOk = typeof c.speed === "number" && isFinite(c.speed);
+  const headOk = typeof c.heading === "number" && isFinite(c.heading);
+  b.setInt32(0, Math.round(c.latitude * 1e7), true);
+  b.setInt32(4, Math.round(c.longitude * 1e7), true);
+  b.setUint16(8, speedOk ? Math.min(65535, Math.round(c.speed * 100)) : 0, true);
+  b.setUint16(10, headOk ? Math.round(((c.heading % 360) + 360) % 360 * 100) : 0, true);
+  b.setUint16(12, Math.min(65535, Math.round((c.accuracy || 999) * 10)), true);
+  b.setUint16(14, (speedOk ? 1 : 0) | (headOk ? 2 : 0), true);
+  b.setUint32(16, Math.floor((p.timestamp || Date.now()) / 1000), true);
+  b.setInt16(20, -new Date().getTimezoneOffset(), true);
+  return b.buffer;
+}
+
+async function sendLatest() {
+  if (!posChar || !last || sending) return;
+  sending = true;
+  try {
+    const data = packet(last);
+    if (posChar.writeValueWithoutResponse) await posChar.writeValueWithoutResponse(data);
+    else await posChar.writeValue(data);
+    sent++;
+    const now = Date.now();
+    sentWindow.push(now);
+    sentWindow = sentWindow.filter((t) => now - t < 10000);
+    $("sent").textContent = sent;
+    $("rate").textContent = (sentWindow.length / 10).toFixed(1) + " Hz";
+  } catch (e) {
+    err("Send failed: " + e.message);
+  } finally {
+    sending = false;
+  }
+}
+
+function startLocation() {
+  if (watchId !== null || !navigator.geolocation) return;
+  setRow("geo", "Starting...");
+  watchId = navigator.geolocation.watchPosition((p) => {
+    last = p;
+    const c = p.coords;
+    setRow("geo", c.latitude.toFixed(5) + ", " + c.longitude.toFixed(5), "ok");
+    setRow("acc", Math.round(c.accuracy) + " m", c.accuracy < 30 ? "ok" : "warn");
+    setRow("spd", typeof c.speed === "number" && isFinite(c.speed) ? Math.round(c.speed * 3.6) + " km/h" : "-");
+  }, (e) => {
+    setRow("geo", e.code === 1 ? "Permission denied" : "No signal", "warn");
+    if (e.code === 1) err("Allow location for this page (site settings), then tap Connect again.");
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+}
+
+function stopLocation() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+}
+
+async function keepAwake() {
+  if (!("wakeLock" in navigator)) { setRow("wake", "Not supported", "warn"); return; }
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    setRow("wake", "Kept on", "ok");
+    wakeLock.addEventListener("release", () => setRow("wake", "Released", "warn"));
+  } catch (e) { setRow("wake", "Denied", "warn"); }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && wanted) keepAwake();
+});
+
+function onStatus(ev) {
+  const t = new TextDecoder().decode(ev.target.value).split("|");
+  $("cue").textContent = t[1] || "-";
+  $("cue2").textContent = t[2] || "";
+}
+
+async function linkGatt() {
+  setState("Linking", "warn");
+  setRow("bt", "Connecting...");
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SVC);
+  posChar = await svc.getCharacteristic(POS);
+  try {
+    const st = await svc.getCharacteristic(STATUS);
+    st.addEventListener("characteristicvaluechanged", onStatus);
+    await st.startNotifications();
+    onStatus({ target: { value: await st.readValue() } });
+  } catch (e) { /* status is optional */ }
+  setState("Linked", "ok");
+  setRow("bt", device.name || "BikeNode", "ok");
+  $("connectText").textContent = "Linked";
+  err("");
+}
+
+async function reconnect() {
+  posChar = null;
+  for (let i = 0; wanted && i < 30; i++) {
+    setState("Reconnecting", "warn");
+    setRow("bt", "Lost - retrying", "warn");
+    try { await linkGatt(); return; } catch (e) { await new Promise((r) => setTimeout(r, Math.min(1000 * (i + 1), 5000))); }
+  }
+  if (wanted) { setState("Not linked"); setRow("bt", "Out of range", "warn"); $("connectText").textContent = "Connect"; }
+}
+
+$("connect").addEventListener("click", async () => {
+  err("");
+  wanted = true;
+  startLocation();
+  keepAwake();
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SVC] }, { name: "BikeNode" }],
+        optionalServices: [SVC],
+      });
+      device.addEventListener("gattserverdisconnected", reconnect);
+    }
+    if (!device.gatt.connected) await linkGatt();
+    if (!timer) timer = setInterval(sendLatest, 1000);
+  } catch (e) {
+    setState("Not linked");
+    setRow("bt", "Off");
+    if (e.name !== "NotFoundError") err(e.message);   /* NotFoundError: chooser cancelled */
+  }
+});
+
+$("stop").addEventListener("click", () => {
+  wanted = false;
+  clearInterval(timer); timer = null;
+  stopLocation();
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  posChar = null;
+  if (wakeLock) wakeLock.release().catch(() => {});
+  setState("Not linked");
+  setRow("bt", "Off");
+  setRow("geo", "Stopped");
+  $("connectText").textContent = "Connect";
+  $("rate").textContent = "";
+});
+</script>
+</body>
+</html>
