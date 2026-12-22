@@ -40,6 +40,20 @@
   button.go:disabled { opacity: .5; }
   button.sq { width: 56px; background: var(--panel); color: var(--text); border: 1px solid var(--line); font-size: 15px; }
   .note { font-size: 13px; color: var(--dim); line-height: 1.45; margin: 14px 0 0; }
+  h2 { font: 700 12px var(--mono); color: var(--dim); letter-spacing: .04em; text-transform: uppercase; margin: 22px 0 8px; }
+  .search { display: flex; gap: 8px; }
+  .search input { flex: 1; min-width: 0; height: 48px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
+                  color: var(--text); font: 16px var(--sans); padding: 0 12px; }
+  .search button, .res button, .spot { height: 48px; padding: 0 14px; background: var(--panel); color: var(--text);
+                  border: 1px solid var(--line); font-size: 15px; }
+  .res { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .res .t { flex: 1; min-width: 0; }
+  .res .t b { display: block; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .res .t span { display: block; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .res button { height: 40px; padding: 0 12px; }
+  .res button.go2 { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .spot { width: 100%; margin-top: 8px; }
+  .msg { font-size: 14px; color: var(--dim); margin: 8px 0 0; min-height: 1.2em; }
 </style>
 </head>
 <body>
@@ -60,6 +74,14 @@
     <div class="row"><span class="k">Sent</span><span class="v" id="sent">0</span></div>
     <div class="row"><span class="k">Screen lock</span><span class="v" id="wake">-</span></div>
   </div>
+  <h2>Where to?</h2>
+  <form class="search" id="searchForm">
+    <input id="q" type="search" placeholder="Search a place in Pune" autocomplete="off" enterkeyhint="search">
+    <button type="submit">Search</button>
+  </form>
+  <div id="results"></div>
+  <button class="spot" id="saveSpot" type="button">Save my current spot as a favourite</button>
+  <p class="msg" id="destMsg">Go: BikeNode finds the fastest route on its offline road map. Save: adds it to Menu &rsaquo; Where to?</p>
   <p class="err" id="err"></p>
   <p class="note" id="support"></p>
 
@@ -74,8 +96,10 @@
 const SVC    = "b1ce0001-7a3e-4c1e-9d2b-5f0e8c6a1b00";
 const POS    = "b1ce0002-7a3e-4c1e-9d2b-5f0e8c6a1b00";
 const STATUS = "b1ce0003-7a3e-4c1e-9d2b-5f0e8c6a1b00";
+const DEST   = "b1ce0004-7a3e-4c1e-9d2b-5f0e8c6a1b00";
 const $ = (id) => document.getElementById(id);
 
+let destChar = null;
 let device = null, posChar = null, watchId = null, wakeLock = null, timer = null;
 let last = null, sent = 0, wanted = false, sending = false, sentWindow = [];
 
@@ -178,6 +202,7 @@ async function linkGatt() {
   const server = await device.gatt.connect();
   const svc = await server.getPrimaryService(SVC);
   posChar = await svc.getCharacteristic(POS);
+  try { destChar = await svc.getCharacteristic(DEST); } catch (e) { destChar = null; }   /* older firmware */
   try {
     const st = await svc.getCharacteristic(STATUS);
     st.addEventListener("characteristicvaluechanged", onStatus);
@@ -191,7 +216,7 @@ async function linkGatt() {
 }
 
 async function reconnect() {
-  posChar = null;
+  posChar = null; destChar = null;
   for (let i = 0; wanted && i < 30; i++) {
     setState("Reconnecting", "warn");
     setRow("bt", "Lost - retrying", "warn");
@@ -234,6 +259,63 @@ $("stop").addEventListener("click", () => {
   setRow("geo", "Stopped");
   $("connectText").textContent = "Connect";
   $("rate").textContent = "";
+});
+
+/* ---- destinations: OpenStreetMap search (Nominatim), sent to the board's favourites ---- */
+const PUNE_VIEWBOX = "73.64,18.88,74.05,18.36";       /* the offline map's area */
+function shortName(r) {
+  const n = (r.name || r.display_name.split(",")[0] || "Place").normalize("NFKD").replace(/[^\x20-\x7E]/g, "").trim();
+  return (n || "Place").slice(0, 31);
+}
+function destMsg(t, bad) { const e = $("destMsg"); e.textContent = t; e.style.color = bad ? "var(--warn)" : ""; }
+
+async function sendDest(kind, name, lat, lon) {
+  if (!destChar) { destMsg("Connect to BikeNode first (and update its firmware if this keeps failing).", true); return; }
+  const data = new TextEncoder().encode(`${kind}|${name.replace(/\|/g, " ")}|${lat.toFixed(6)}|${lon.toFixed(6)}`);
+  while (sending) await new Promise((r) => setTimeout(r, 40));     /* one GATT operation at a time */
+  sending = true;
+  try {
+    await destChar.writeValue(data);
+    destMsg(kind === "G" ? `Routing to ${name} on BikeNode...` : `Saved ${name} on BikeNode.`);
+  } catch (e) { destMsg("Send failed: " + e.message, true); }
+  finally { sending = false; }
+}
+
+$("searchForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const q = $("q").value.trim();
+  if (!q) return;
+  $("results").textContent = "";
+  destMsg("Searching OpenStreetMap...");
+  try {
+    const url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=in&bounded=1" +
+                "&viewbox=" + PUNE_VIEWBOX + "&q=" + encodeURIComponent(q);
+    const res = await (await fetch(url, { headers: { "Accept": "application/json" } })).json();
+    if (!res.length) { destMsg("Nothing found in the map area. Try a landmark or area name.", true); return; }
+    destMsg(res.length + " result" + (res.length > 1 ? "s" : "") + " (data (c) OpenStreetMap contributors)");
+    for (const r of res) {
+      const row = document.createElement("div"); row.className = "res";
+      const t = document.createElement("div"); t.className = "t";
+      const b = document.createElement("b"); b.textContent = r.name || r.display_name.split(",")[0];
+      const sp = document.createElement("span"); sp.textContent = r.display_name.split(",").slice(1, 3).join(",").trim();
+      t.append(b, sp);
+      const save = document.createElement("button"); save.textContent = "Save";
+      const go = document.createElement("button"); go.textContent = "Go"; go.className = "go2";
+      const lat = parseFloat(r.lat), lon = parseFloat(r.lon), name = shortName(r);
+      save.onclick = () => sendDest("A", name, lat, lon);
+      go.onclick = () => sendDest("G", name, lat, lon);
+      row.append(t, save, go);
+      $("results").append(row);
+    }
+  } catch (e) { destMsg("Search failed (needs mobile data): " + e.message, true); }
+});
+
+$("saveSpot").addEventListener("click", () => {
+  if (!last) { destMsg("No location yet: tap Connect and wait for a fix.", true); return; }
+  const d = new Date();
+  const name = "Spot " + String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0") + " " +
+               String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  sendDest("A", name, last.coords.latitude, last.coords.longitude);
 });
 </script>
 </body>
